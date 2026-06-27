@@ -5,6 +5,7 @@ local CommandHandler = {}
 
 -- 已处理的命令 ID 集合（防止重复处理）
 local processedCommands = {}
+local debugLog = _G._mcpBridgeDebugLog or function() end
 
 -- ========== 辅助函数 ==========
 
@@ -139,87 +140,79 @@ function CommandHandler.poll(bridgePath)
         local filePath = files[i]
         local fileName = CS.System.IO.Path.GetFileNameWithoutExtension(filePath)
 
-        -- 跳过已处理的命令
-        if processedCommands[fileName] then
-            goto continue
-        end
-
-        -- 读取并执行命令
-        local success, content = pcall(function()
-            local f = io.open(filePath, "r")
-            if f then
-                local txt = f:read("*a")
-                f:close()
-                return txt
-            end
-            return nil
-        end)
-
-        if success and content then
-            -- 调试：打印原始内容
-            fprint("[MCPBridge] 原始内容长度: " .. #content)
-            fprint("[MCPBridge] 原始内容: " .. string.sub(content, 1, 200))
-
-            -- 解析 JSON
-            local jsonOk, cmd = pcall(function()
-                return CS.FairyEditor.JsonUtil.DecodeJson(content)
+        if not processedCommands[fileName] then
+            -- 读取并执行命令
+            local success, content = pcall(function()
+                return CS.System.IO.File.ReadAllText(filePath)
             end)
-
-            if not jsonOk then
-                fprint("[MCPBridge] JSON 解析失败: " .. tostring(cmd))
+            if not success then
+                debugLog("read command failed: " .. tostring(filePath) .. " | " .. tostring(content))
             end
 
-            if jsonOk and cmd then
-                -- FairyGUI 的 JsonUtil.DecodeJson 返回 C# Dictionary
-                local action = nil
-                local cmdId = nil
-                local params = {}
+            if success and content then
+                -- 调试：打印原始内容
+                fprint("[MCPBridge] 原始内容长度: " .. #content)
+                fprint("[MCPBridge] 原始内容: " .. string.sub(content, 1, 200))
 
-                -- 遍历 Keys 集合获取值
-                if cmd.Keys then
-                    local enumerator = cmd.Keys:GetEnumerator()
-                    while enumerator:MoveNext() do
-                        local key = enumerator.Current
-                        local value = nil
-                        pcall(function()
-                            value = cmd:get_Item(key)
-                        end)
-                        if key == "action" then action = value end
-                        if key == "id" then cmdId = value end
-                        if key == "params" then params = csharpToLua(value) or {} end
+                -- 解析 JSON
+                local jsonOk, cmd = pcall(function()
+                    return CS.FairyEditor.JsonUtil.DecodeJson(content)
+                end)
+
+                if not jsonOk then
+                    fprint("[MCPBridge] JSON 解析失败: " .. tostring(cmd))
+                end
+
+                if jsonOk and cmd then
+                    -- FairyGUI 的 JsonUtil.DecodeJson 返回 C# Dictionary
+                    local action = nil
+                    local cmdId = nil
+                    local params = {}
+
+                    -- 遍历 Keys 集合获取值
+                    if cmd.Keys then
+                        local enumerator = cmd.Keys:GetEnumerator()
+                        while enumerator:MoveNext() do
+                            local key = enumerator.Current
+                            local value = nil
+                            pcall(function()
+                                value = cmd:get_Item(key)
+                            end)
+                            if key == "action" then action = value end
+                            if key == "id" then cmdId = value end
+                            if key == "params" then params = csharpToLua(value) or {} end
+                        end
+                    end
+
+                    fprint("[MCPBridge] 收到命令: " .. (action or "unknown"))
+
+                    -- 执行命令
+                    local result = CommandHandler.execute(cmd, bridgePath)
+
+                    -- 写入结果
+                    CommandHandler.writeResult(bridgePath, fileName, result)
+
+                    -- 命令执行完毕后重置 runInBackground
+                    -- 确保即使 F5 等模式在 handler 内部覆盖了此值，也能恢复
+                    CS.UnityEngine.Application.runInBackground = true
+
+                    -- 标记为已处理
+                    processedCommands[fileName] = true
+
+                    -- 清理旧记录（保留最近 100 个）
+                    local count = 0
+                    for _ in pairs(processedCommands) do count = count + 1 end
+                    if count > 100 then
+                        processedCommands = {}
                     end
                 end
-
-                fprint("[MCPBridge] 收到命令: " .. (action or "unknown"))
-
-                -- 执行命令
-                local result = CommandHandler.execute(cmd, bridgePath)
-
-                -- 写入结果
-                CommandHandler.writeResult(bridgePath, fileName, result)
-
-                -- 命令执行完毕后重置 runInBackground
-                -- 确保即使 F5 等模式在 handler 内部覆盖了此值，也能恢复
-                CS.UnityEngine.Application.runInBackground = true
-
-                -- 标记为已处理
-                processedCommands[fileName] = true
-
-                -- 清理旧记录（保留最近 100 个）
-                local count = 0
-                for _ in pairs(processedCommands) do count = count + 1 end
-                if count > 100 then
-                    processedCommands = {}
-                end
             end
+
+            -- 删除命令文件
+            pcall(function()
+                CS.System.IO.File.Delete(filePath)
+            end)
         end
-
-        -- 删除命令文件
-        pcall(function()
-            CS.FairyEditor.IOUtil.DeleteFile(filePath, false)
-        end)
-
-        ::continue::
     end
 end
 
@@ -352,16 +345,11 @@ function CommandHandler.writeResult(bridgePath, cmdId, result)
 
     local success, err = pcall(function()
         local content = tableToJson(result)
-        local f = io.open(resultPath, "w")
-        if f then
-            f:write(content)
-            f:close()
-        else
-            fprint("[MCPBridge] 无法写入结果文件: " .. resultPath)
-        end
+        CS.System.IO.File.WriteAllText(resultPath, content)
     end)
 
     if not success then
+        debugLog("write result failed: " .. tostring(resultPath) .. " | " .. tostring(err))
         fprint("[MCPBridge] 写入结果失败: " .. tostring(err))
     end
 end

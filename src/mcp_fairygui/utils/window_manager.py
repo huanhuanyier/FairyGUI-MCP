@@ -28,7 +28,7 @@ class EditorWindowManager:
     """FairyGUI 编辑器窗口管理器"""
 
     # FairyGUI 编辑器窗口标题关键词（按优先级排序）
-    WINDOW_PATTERNS = ["ui_project"]
+    WINDOW_PATTERNS = ["FairyGUI", "FGUIProject", "ui_project"]
 
     def __init__(self):
         self._hwnd: Optional[int] = None

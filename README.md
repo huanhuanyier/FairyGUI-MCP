@@ -103,6 +103,10 @@ AI 助手可以浏览 UI 资源、打开和预览组件、截图验证、切换�
 | `fg_editor_reload_plugin` | 热重载命令处理器（无需重启插件） |
 | `fg_editor_reload_all_plugins` | 重载所有 FairyGUI 插件 |
 
+## 操作规范
+
+- [FairyGUI MCP 操作说明：项目结构与组件归属规则](docs/fairygui-mcp-operation-rules.zh.md)
+
 ## 系统要求
 
 - **Python** 3.10+

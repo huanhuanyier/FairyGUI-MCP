@@ -6,6 +6,36 @@ local App = App
 
 -- 插件路径
 local bridgePath = PluginPath .. "/bridge"
+local debugLogPath = bridgePath:gsub("/", "\\") .. "\\startup_debug.txt"
+local commandHandlerPath = PluginPath:gsub("/", "\\") .. "\\src\\command_handler.lua"
+
+local function debugLog(message)
+    pcall(function()
+        local line = os.date("%H:%M:%S") .. " " .. tostring(message) .. "\n"
+        CS.System.IO.File.AppendAllText(debugLogPath, line)
+    end)
+end
+_G._mcpBridgeDebugLog = debugLog
+
+pcall(function()
+    CS.System.IO.File.WriteAllText(debugLogPath, "")
+end)
+debugLog("main.lua start, PluginPath=" .. tostring(PluginPath))
+debugLog("commandHandlerPath=" .. tostring(commandHandlerPath))
+
+local function loadLuaFile(path)
+    debugLog("loadLuaFile exists=" .. tostring(CS.System.IO.File.Exists(path)))
+    local content = CS.System.IO.File.ReadAllText(path)
+    local loader = loadstring or load
+    if not loader then
+        error("Lua loader not available")
+    end
+    local chunk, compileErr = loader(content, "@" .. tostring(path))
+    if not chunk then
+        error(compileErr)
+    end
+    return chunk()
+end
 
 -- ========== fprint 拦截（日志缓冲区） ==========
 -- 环形缓冲区，最多保留 500 条
@@ -38,11 +68,14 @@ _G._mcpLogBuffer = _logBuffer
 
 -- 命令处理模块（用 pcall 保护，防止语法错误导致插件崩溃）
 local loadOk, CommandHandler = pcall(function()
-    return dofile(PluginPath .. "/src/command_handler.lua")
+    return loadLuaFile(commandHandlerPath)
 end)
 if not loadOk then
+    debugLog("command_handler.lua load failed: " .. tostring(CommandHandler))
     fprint("[MCPBridge]  加载 command_handler.lua 失败: " .. tostring(CommandHandler))
     CommandHandler = nil
+else
+    debugLog("command_handler.lua load ok")
 end
 
 -- 定时器回调引用 — 存入 _G 使其跨重载持久化
@@ -98,7 +131,7 @@ local function init()
                 CS.System.IO.File.Delete(reloadSignalPath)
             end)
             local ok, newHandler = pcall(function()
-                return dofile(PluginPath .. "/src/command_handler.lua")
+                return loadLuaFile(commandHandlerPath)
             end)
             if ok and newHandler then
                 CommandHandler = newHandler
