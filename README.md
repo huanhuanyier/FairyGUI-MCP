@@ -77,6 +77,9 @@ AI 助手可以浏览 UI 资源、打开和预览组件、截图验证、切换�
 | `fg_editor_save` | 保存当前打开的组件 |
 | `fg_editor_close` | 关闭当前组件 |
 | `fg_editor_get_selection` | 获取编辑器中当前选中的元素 |
+| `fg_editor_select_element` | 按名称选中当前组件元素（旧接口） |
+| `fg_editor_select_node` | 按名称、ID 或路径选中当前组件节点，返回 JSON 定位结果 |
+| `fg_editor_jump_resource` | 跳转到包内资源（组件最可靠，非组件资源会返回 warning） |
 
 ### 预览与截图
 
@@ -86,6 +89,7 @@ AI 助手可以浏览 UI 资源、打开和预览组件、截图验证、切换�
 | `fg_editor_start_test` | 启动 F5 预览测试（支持指定设备分辨率，如 iPhone X、iPad Pro） |
 | `fg_editor_stop_test` | 停止 F5 预览 |
 | `fg_editor_capture_preview` | 截取预览运行中的截图（支持切换设备分辨率） |
+| `fg_editor_capture_state` | 打开组件、切换控制器状态、启动预览并截图，返回 JSON 验收结果 |
 | `fg_editor_screenshot` | 截取编辑器全屏或组件画布截图 |
 
 ### 控制器操作
@@ -467,7 +471,7 @@ Open FairyGUI editor and look for `[MCPBridge] Plugin started` in the console.
 
 Call `fg_editor_status` — you should see "Editor: Running, Plugin communication: OK".
 
-## Available Tools (33)
+## Available Tools (36)
 
 | Tool | Description |
 |------|-------------|
@@ -494,9 +498,12 @@ Call `fg_editor_status` — you should see "Editor: Running, Plugin communicatio
 | `fg_editor_start_test` | Start F5 preview (with device) |
 | `fg_editor_stop_test` | Stop F5 preview |
 | `fg_editor_capture_preview` | Capture preview screenshot |
+| `fg_editor_capture_state` | Open component, switch controller state, capture preview, and return JSON path |
 | `fg_editor_screenshot` | Capture editor/canvas screenshot |
 | `fg_editor_get_selection` | Get selected elements |
 | `fg_editor_select_element` | Select an element on the editor canvas |
+| `fg_editor_select_node` | Select a node by name, id, or path |
+| `fg_editor_jump_resource` | Jump to a package resource |
 | `fg_editor_list_controllers` | List controllers with pages |
 | `fg_editor_switch_controller` | Switch controller page |
 | `fg_editor_save` | Save component |

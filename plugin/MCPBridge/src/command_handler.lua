@@ -249,6 +249,8 @@ function CommandHandler.execute(cmd, bridgePath)
         ["switch_controller"] = CommandHandler.handleSwitchController,
         ["list_controllers"] = CommandHandler.handleListControllers,
         ["select_element"] = CommandHandler.handleSelectElement,
+        ["select_node"] = CommandHandler.handleSelectNode,
+        ["jump_resource"] = CommandHandler.handleJumpResource,
         ["probe_plugin_api"] = CommandHandler.handleProbePluginApi,
         ["probe_publish"] = CommandHandler.handleProbePublish,
         ["open_publish_settings"] = CommandHandler.handleOpenPublishSettings,
@@ -1580,6 +1582,377 @@ function CommandHandler.handleSelectElement(params, bridgePath)
         note = inspectorSynced
             and "selection 已更新且检查器面板已同步"
             or "selection 已更新（画布选中框已切换）。检查器面板的 inspectingTarget 是 FairyEditor 私有 setter，外部 Lua 无法写入；如需查看元素属性请在编辑器中手动点击。"
+    }
+end
+
+-- ========== 增强定位与资源跳转命令 ==========
+
+local function getEditorChildren(parent)
+    local children = nil
+    pcall(function() children = parent.children end)
+    if children and children.Count then
+        return children
+    end
+    return nil
+end
+
+local function getEditorChildByName(parent, childName)
+    local child = nil
+    pcall(function() child = parent:GetChild(childName) end)
+    if child then
+        return child
+    end
+
+    local children = getEditorChildren(parent)
+    if children then
+        for i = 0, children.Count - 1 do
+            local candidate = children[i]
+            if candidate and candidate.name == childName then
+                return candidate
+            end
+        end
+    end
+    return nil
+end
+
+local function getEditorNodeInfo(node, path)
+    local info = {
+        id = "",
+        name = "",
+        path = path or "",
+        type = "unknown"
+    }
+    pcall(function() info.id = node.id or "" end)
+    pcall(function() info.name = node.name or "" end)
+    pcall(function() info.type = tostring(node.objectType or "unknown") end)
+    return info
+end
+
+local function findNodeByPath(content, selector)
+    local current = content
+    local currentPath = ""
+    for part in selector:gmatch("[^/]+") do
+        if part ~= "" then
+            current = getEditorChildByName(current, part)
+            if not current then
+                return nil, currentPath
+            end
+            if currentPath == "" then
+                currentPath = part
+            else
+                currentPath = currentPath .. "/" .. part
+            end
+        end
+    end
+    if current == content then
+        return nil, ""
+    end
+    return current, currentPath
+end
+
+local function findNodeRecursive(parent, selector, by, currentPath, depth)
+    if depth > 32 then
+        return nil, nil
+    end
+
+    local children = getEditorChildren(parent)
+    if not children then
+        return nil, nil
+    end
+
+    for i = 0, children.Count - 1 do
+        local child = children[i]
+        if child then
+            local childName = ""
+            local childId = ""
+            pcall(function() childName = child.name or "" end)
+            pcall(function() childId = child.id or "" end)
+
+            local childPath = childName
+            if currentPath and currentPath ~= "" then
+                childPath = currentPath .. "/" .. childName
+            end
+
+            if by == "name" and childName == selector then
+                return child, childPath
+            end
+            if by == "id" and childId == selector then
+                return child, childPath
+            end
+
+            local found, foundPath = findNodeRecursive(child, selector, by, childPath, depth + 1)
+            if found then
+                return found, foundPath
+            end
+        end
+    end
+
+    return nil, nil
+end
+
+local function findEditorNode(content, selector, by)
+    if by == "path" then
+        return findNodeByPath(content, selector)
+    end
+    return findNodeRecursive(content, selector, by, "", 0)
+end
+
+local function isSameEditorNode(a, b)
+    if a == b then
+        return true
+    end
+    if not a or not b then
+        return false
+    end
+
+    local aid, bid = "", ""
+    local aname, bname = "", ""
+    pcall(function() aid = a.id or "" end)
+    pcall(function() bid = b.id or "" end)
+    pcall(function() aname = a.name or "" end)
+    pcall(function() bname = b.name or "" end)
+
+    if aid ~= "" and aid == bid then
+        return true
+    end
+    return aname ~= "" and aname == bname
+end
+
+local function trySyncInspector(doc, targetNode)
+    local method = "none"
+    local synced = false
+
+    pcall(function()
+        local methodCandidates = {
+            "InspectObject", "Inspect", "SetInspectingTarget",
+            "DoInspect", "UpdateInspectingTarget",
+        }
+        for _, methodName in ipairs(methodCandidates) do
+            local args = CS.System.Array.CreateInstance(typeof(CS.System.Object), 1)
+            args:SetValue(targetNode, 0)
+            local invokeOk = pcall(function()
+                App.docFactory:InvokeDocumentMethod(methodName, args)
+            end)
+            if invokeOk and doc.inspectingTarget and isSameEditorNode(doc.inspectingTarget, targetNode) then
+                synced = true
+                method = "InvokeDocumentMethod(" .. methodName .. ")"
+                break
+            end
+        end
+    end)
+
+    return synced, method
+end
+
+function CommandHandler.handleSelectNode(params, bridgePath)
+    local selector = params.selector
+    local by = params.by or "name"
+
+    if not selector or selector == "" then
+        error("缺少参数: selector")
+    end
+    if by ~= "name" and by ~= "id" and by ~= "path" then
+        error("by 只支持 name、id 或 path")
+    end
+
+    local doc = App.activeDoc
+    if not doc then
+        error("没有打开的文档")
+    end
+
+    local content = doc.content
+    if not content then
+        error("无法获取文档组件")
+    end
+
+    local targetNode, matchedPath = findEditorNode(content, selector, by)
+    if not targetNode then
+        error("节点不存在: " .. selector .. " (by=" .. by .. ")")
+    end
+
+    pcall(function() doc:UnselectAll() end)
+
+    local selectOk, selectErr = pcall(function()
+        doc:SelectObject(targetNode, true, true)
+    end)
+    if not selectOk then
+        error("选中失败: " .. tostring(selectErr))
+    end
+
+    local inspectorSynced, inspectorSyncMethod = trySyncInspector(doc, targetNode)
+
+    local selectionVerified = false
+    pcall(function()
+        local sel = doc:GetSelection()
+        if sel and sel.Count == 1 and isSameEditorNode(sel[0], targetNode) then
+            selectionVerified = true
+        end
+    end)
+
+    return {
+        selected = true,
+        selector = selector,
+        by = by,
+        node = getEditorNodeInfo(targetNode, matchedPath),
+        selection_verified = selectionVerified,
+        inspector_synced = inspectorSynced,
+        inspector_sync_method = inspectorSyncMethod,
+        note = inspectorSynced
+            and "selection 已更新且检查器面板已同步"
+            or "selection 已更新（画布选中框已切换）。检查器面板的 inspectingTarget 是 FairyEditor 私有 setter，外部 Lua 无法保证同步；如需查看元素属性请在编辑器中手动点击。"
+    }
+end
+
+local function normalizeResourcePath(value)
+    local text = tostring(value or "")
+    text = text:gsub("\\", "/")
+    text = text:gsub("^/+", "")
+    text = text:gsub("/+", "/")
+    text = text:gsub("%.xml$", "")
+    return text
+end
+
+local function joinResourcePath(path, name)
+    local cleanPath = tostring(path or ""):gsub("\\", "/")
+    if cleanPath == "" or cleanPath == "/" then
+        return tostring(name or "")
+    end
+    if cleanPath:sub(-1) == "/" then
+        return cleanPath .. tostring(name or "")
+    end
+    return cleanPath .. "/" .. tostring(name or "")
+end
+
+local function getPackageItemInfo(item)
+    local info = {
+        id = "",
+        name = "",
+        path = "",
+        type = "unknown",
+        url = ""
+    }
+    pcall(function() info.id = item.id or "" end)
+    pcall(function() info.name = item.name or "" end)
+    pcall(function() info.path = item.path or "" end)
+    pcall(function() info.type = tostring(item.type or "unknown") end)
+    pcall(function() info.url = item:GetURL() or "" end)
+    return info
+end
+
+local function resourceItemMatchesPath(item, targetPath)
+    local info = getPackageItemInfo(item)
+    local fileName = ""
+    pcall(function() fileName = item.fileName or "" end)
+
+    local candidates = {
+        info.name,
+        fileName,
+        joinResourcePath(info.path, info.name),
+        joinResourcePath(info.path, fileName)
+    }
+
+    local normalizedTarget = normalizeResourcePath(targetPath)
+    for _, candidate in ipairs(candidates) do
+        if normalizeResourcePath(candidate) == normalizedTarget then
+            return true
+        end
+    end
+    return false
+end
+
+local function findResourceItem(pkg, resourceName, resourceId, resourcePath)
+    if resourceName and resourceName ~= "" then
+        local item = nil
+        pcall(function() item = pkg:FindItemByName(resourceName) end)
+        if item then
+            return item
+        end
+    end
+
+    local items = nil
+    pcall(function() items = pkg.items end)
+    if not items or not items.Count then
+        return nil
+    end
+
+    for i = 0, items.Count - 1 do
+        local item = items[i]
+        if item then
+            local info = getPackageItemInfo(item)
+            if resourceId and resourceId ~= "" and info.id == resourceId then
+                return item
+            end
+            if resourceName and resourceName ~= "" and info.name == resourceName then
+                return item
+            end
+            if resourcePath and resourcePath ~= "" and resourceItemMatchesPath(item, resourcePath) then
+                return item
+            end
+        end
+    end
+
+    return nil
+end
+
+function CommandHandler.handleJumpResource(params, bridgePath)
+    local pkgName = params.package_name
+    local resourceName = params.resource_name
+    local resourceId = params.resource_id
+    local resourcePath = params.resource_path
+
+    if not pkgName or pkgName == "" then
+        error("缺少参数: package_name")
+    end
+
+    local selectorCount = 0
+    if resourceName and resourceName ~= "" then selectorCount = selectorCount + 1 end
+    if resourceId and resourceId ~= "" then selectorCount = selectorCount + 1 end
+    if resourcePath and resourcePath ~= "" then selectorCount = selectorCount + 1 end
+    if selectorCount == 0 then
+        error("缺少资源选择器: resource_name/resource_id/resource_path")
+    end
+    if selectorCount > 1 then
+        error("resource_name、resource_id、resource_path 只能指定一个")
+    end
+
+    local pkg = App.project:GetPackageByName(pkgName)
+    if not pkg then
+        error("包不存在: " .. pkgName)
+    end
+
+    local item = findResourceItem(pkg, resourceName, resourceId, resourcePath)
+    if not item then
+        error("资源不存在: " .. (resourceName or resourceId or resourcePath))
+    end
+
+    local info = getPackageItemInfo(item)
+    if info.url == "" then
+        return {
+            jumped = false,
+            package_name = pkgName,
+            resource = info,
+            method = "item:GetURL",
+            warning = "资源没有可打开的 URL"
+        }
+    end
+
+    local openOk, openErr = pcall(function()
+        App.docView:OpenDocument(info.url, true)
+    end)
+
+    local warning = ""
+    if not openOk then
+        warning = "FairyEditor 未能打开该资源: " .. tostring(openErr)
+    elseif info.type ~= "component" then
+        warning = "非 component 资源的可见跳转取决于 FairyEditor 文档支持；如果没有视觉变化，请在包面板中手动定位。"
+    end
+
+    return {
+        jumped = openOk,
+        package_name = pkgName,
+        resource = info,
+        method = "docView:OpenDocument",
+        warning = warning
     }
 end
 

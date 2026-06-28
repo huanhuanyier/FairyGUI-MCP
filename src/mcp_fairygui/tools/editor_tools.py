@@ -273,6 +273,188 @@ def register(mcp: FastMCP, bridge_path: Path):
         return f"截图失败: {result.get('error', '未知错误')}"
 
     @mcp.tool()
+    def fg_editor_capture_state(
+        package_name: str,
+        component_name: str,
+        controller_name: Optional[str] = None,
+        page_index: Optional[int] = None,
+        page_name: Optional[str] = None,
+        save_name: Optional[str] = None,
+        device_name: Optional[str] = None
+    ) -> str:
+        """打开组件、切换控制器状态并截取预览图
+
+        这是面向自动验收的编排工具：先打开组件，再启动 F5 预览；如果指定
+        controller_name，会切换到指定 page_index 或 page_name；最后截取预览图并返回
+        机器可读 JSON，便于流水线继续读取 screenshot_path。
+
+        Args:
+            package_name: 包名
+            component_name: 组件名（不含 .xml 后缀）
+            controller_name: 控制器名称（可选）
+            page_index: 目标页索引（从 0 开始，与 page_name 二选一）
+            page_name: 目标页名称（会从组件 XML 映射为 page_index）
+            save_name: 截图文件名（不含扩展名），不指定则自动生成
+            device_name: 设备名称（可选），传给预览和截图命令
+
+        Returns:
+            JSON 字符串，包含步骤、控制器状态和截图路径；失败时包含 failed_step。
+        """
+        steps = []
+
+        if controller_name is None and (page_index is not None or page_name is not None):
+            return _json_result({
+                "status": "error",
+                "code": "MISSING_CONTROLLER_NAME",
+                "message": "指定 page_index 或 page_name 时必须同时指定 controller_name",
+                "package_name": package_name,
+                "component_name": component_name,
+                "steps": steps,
+            })
+
+        if controller_name is not None and page_index is not None and page_name is not None:
+            return _json_result({
+                "status": "error",
+                "code": "AMBIGUOUS_CONTROLLER_PAGE",
+                "message": "page_index 和 page_name 只能指定一个",
+                "package_name": package_name,
+                "component_name": component_name,
+                "controller_name": controller_name,
+                "steps": steps,
+            })
+
+        if controller_name is not None and page_index is None and page_name is None:
+            return _json_result({
+                "status": "error",
+                "code": "MISSING_CONTROLLER_PAGE",
+                "message": "指定 controller_name 时必须同时指定 page_index 或 page_name",
+                "package_name": package_name,
+                "component_name": component_name,
+                "controller_name": controller_name,
+                "steps": steps,
+            })
+
+        if controller_name is not None and page_name is not None:
+            page_map = _get_controller_pages_from_xml(package_name, component_name, controller_name)
+            if page_name not in page_map:
+                return _json_result({
+                    "status": "error",
+                    "code": "PAGE_NAME_NOT_FOUND",
+                    "message": f"控制器页面不存在: {page_name}",
+                    "package_name": package_name,
+                    "component_name": component_name,
+                    "controller_name": controller_name,
+                    "page_name": page_name,
+                    "available_pages": list(page_map.keys()),
+                    "steps": steps,
+                })
+            page_index = page_map[page_name]
+
+        if not save_name:
+            page_token = page_name if page_name is not None else page_index
+            save_name = _make_capture_save_name(component_name, controller_name, page_token)
+
+        open_result = _send_command("open_component", {
+            "package_name": package_name,
+            "component_name": component_name,
+        })
+        steps.append(_step_result("open_component", open_result))
+        if open_result.get("status") != "success":
+            return _capture_state_failure(
+                "OPEN_COMPONENT_FAILED",
+                "open_component",
+                open_result,
+                package_name,
+                component_name,
+                controller_name,
+                page_index,
+                page_name,
+                save_name,
+                device_name,
+                steps,
+            )
+
+        start_params = {
+            "package_name": package_name,
+            "component_name": component_name,
+        }
+        if device_name:
+            start_params["device_name"] = device_name
+        start_result = _send_command("start_test", start_params, timeout_ms=10000)
+        steps.append(_step_result("start_test", start_result))
+        if start_result.get("status") != "success":
+            return _capture_state_failure(
+                "START_TEST_FAILED",
+                "start_test",
+                start_result,
+                package_name,
+                component_name,
+                controller_name,
+                page_index,
+                page_name,
+                save_name,
+                device_name,
+                steps,
+            )
+
+        if controller_name is not None:
+            switch_result = _send_command("switch_controller", {
+                "controller_name": controller_name,
+                "page_index": page_index,
+            })
+            steps.append(_step_result("switch_controller", switch_result))
+            if switch_result.get("status") != "success":
+                return _capture_state_failure(
+                    "SWITCH_CONTROLLER_FAILED",
+                    "switch_controller",
+                    switch_result,
+                    package_name,
+                    component_name,
+                    controller_name,
+                    page_index,
+                    page_name,
+                    save_name,
+                    device_name,
+                    steps,
+                )
+
+        capture_params = {"save_name": save_name}
+        if device_name:
+            capture_params["device_name"] = device_name
+        capture_result = _send_command("capture_preview", capture_params, timeout_ms=10000)
+        steps.append(_step_result("capture_preview", capture_result))
+        if capture_result.get("status") != "success":
+            return _capture_state_failure(
+                "CAPTURE_PREVIEW_FAILED",
+                "capture_preview",
+                capture_result,
+                package_name,
+                component_name,
+                controller_name,
+                page_index,
+                page_name,
+                save_name,
+                device_name,
+                steps,
+            )
+
+        data = capture_result.get("data", {})
+        return _json_result({
+            "status": "success",
+            "package_name": package_name,
+            "component_name": component_name,
+            "controller_name": controller_name,
+            "page_index": page_index,
+            "page_name": page_name,
+            "device_name": device_name,
+            "save_name": save_name,
+            "screenshot_path": data.get("path", ""),
+            "screenshot": data.get("screenshot", f"{save_name}.png"),
+            "capture_source": data.get("capture_source", "unknown"),
+            "steps": steps,
+        })
+
+    @mcp.tool()
     def fg_editor_stop_test() -> str:
         """停止预览模式
 
@@ -432,6 +614,139 @@ def register(mcp: FastMCP, bridge_path: Path):
             return "\n".join(lines)
 
         return f"选中元素失败: {result.get('error', '未知错误')}"
+
+    @mcp.tool()
+    def fg_editor_select_node(
+        selector: str,
+        by: Literal["name", "id", "path"] = "name"
+    ) -> str:
+        """按名称、ID 或路径选中当前组件里的节点
+
+        这是 fg_editor_select_element 的增强版，面向自动化定位。by="name" 会按节点名称
+        查找，by="id" 会按 FairyGUI 节点 id 查找，by="path" 会按斜杠路径逐级查找，例如
+        "Panel/title"。
+
+        Args:
+            selector: 节点选择器
+            by: 选择器类型，支持 name、id、path
+
+        Returns:
+            JSON 字符串，包含选中节点、验证结果和检查器同步状态。
+        """
+        if by not in {"name", "id", "path"}:
+            return _json_result({
+                "status": "error",
+                "code": "INVALID_SELECTOR_KIND",
+                "message": "by 只支持 name、id 或 path",
+                "selector": selector,
+                "by": by,
+            })
+
+        if not selector or not str(selector).strip():
+            return _json_result({
+                "status": "error",
+                "code": "EMPTY_SELECTOR",
+                "message": "selector 不能为空",
+                "selector": selector,
+                "by": by,
+            })
+
+        result = _send_command("select_node", {
+            "selector": selector,
+            "by": by,
+        })
+
+        if result.get("status") != "success":
+            return _json_result({
+                "status": "error",
+                "code": "SELECT_NODE_FAILED",
+                "message": result.get("error", "未知错误"),
+                "selector": selector,
+                "by": by,
+            })
+
+        data = result.get("data", {})
+        return _json_result({
+            "status": "success",
+            "selector": data.get("selector", selector),
+            "by": data.get("by", by),
+            "node": data.get("node", {}),
+            "selection_verified": data.get("selection_verified", False),
+            "inspector_synced": data.get("inspector_synced", False),
+            "inspector_sync_method": data.get("inspector_sync_method", "none"),
+            "note": data.get("note", ""),
+        })
+
+    @mcp.tool()
+    def fg_editor_jump_resource(
+        package_name: str,
+        resource_name: Optional[str] = None,
+        resource_id: Optional[str] = None,
+        resource_path: Optional[str] = None
+    ) -> str:
+        """在编辑器中跳转到包内资源
+
+        该工具用于把 AI 已解析到的图片、组件、字体等资源定位到 FairyGUI 编辑器。
+        component 资源通常可以可靠打开；非 component 资源是否能形成可见文档跳转取决于
+        FairyEditor 内部支持，工具会在 warning 中明确说明。
+
+        Args:
+            package_name: 包名
+            resource_name: 资源名，和 resource_id/resource_path 三选一
+            resource_id: 资源 ID，和 resource_name/resource_path 三选一
+            resource_path: 资源路径，和 resource_name/resource_id 三选一
+
+        Returns:
+            JSON 字符串，包含资源信息、跳转方法和潜在 warning。
+        """
+        selectors = {
+            "resource_name": resource_name,
+            "resource_id": resource_id,
+            "resource_path": resource_path,
+        }
+        active_selectors = {
+            key: value for key, value in selectors.items()
+            if value is not None and str(value).strip()
+        }
+
+        if len(active_selectors) == 0:
+            return _json_result({
+                "status": "error",
+                "code": "MISSING_RESOURCE_SELECTOR",
+                "message": "必须指定 resource_name、resource_id 或 resource_path 之一",
+                "package_name": package_name,
+            })
+        if len(active_selectors) > 1:
+            return _json_result({
+                "status": "error",
+                "code": "AMBIGUOUS_RESOURCE_SELECTOR",
+                "message": "resource_name、resource_id、resource_path 只能指定一个",
+                "package_name": package_name,
+                "selectors": active_selectors,
+            })
+
+        params = {"package_name": package_name}
+        params.update(active_selectors)
+        result = _send_command("jump_resource", params)
+
+        if result.get("status") != "success":
+            return _json_result({
+                "status": "error",
+                "code": "JUMP_RESOURCE_FAILED",
+                "message": result.get("error", "未知错误"),
+                "package_name": package_name,
+                "selectors": active_selectors,
+            })
+
+        data = result.get("data", {})
+        return _json_result({
+            "status": "success",
+            "jumped": data.get("jumped", False),
+            "package_name": data.get("package_name", package_name),
+            "resource": data.get("resource", {}),
+            "method": data.get("method", ""),
+            "warning": data.get("warning", ""),
+        })
 
     @mcp.tool()
     def fg_editor_save() -> str:
@@ -791,6 +1106,76 @@ def _format_result(result: Dict[str, Any], success_msg: str) -> str:
     else:
         error = result.get("error", "未知错误")
         return f"操作失败: {error}"
+
+
+def _json_result(data: Dict[str, Any]) -> str:
+    """返回稳定的 JSON 字符串，供自动化流水线读取。"""
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def _step_result(action: str, result: Dict[str, Any]) -> Dict[str, Any]:
+    """把桥接命令结果压缩成验收步骤记录。"""
+    step = {
+        "action": action,
+        "status": result.get("status", "unknown"),
+    }
+    if result.get("status") == "success":
+        step["data"] = result.get("data", {})
+    else:
+        step["error"] = result.get("error", "未知错误")
+    return step
+
+
+def _make_capture_save_name(
+    component_name: str,
+    controller_name: Optional[str],
+    page_token: Any
+) -> str:
+    """生成可落盘的默认截图文件名。"""
+    parts = ["capture", component_name]
+    if controller_name:
+        parts.append(controller_name)
+    if page_token is not None:
+        parts.append(str(page_token))
+    parts.append(str(int(time.time())))
+    return "_".join(_safe_filename_token(part) for part in parts if part is not None)
+
+
+def _safe_filename_token(value: Any) -> str:
+    token = "".join(
+        ch if ch.isalnum() or ch in {"-", "_"} else "_"
+        for ch in str(value).strip()
+    ).strip("_")
+    return token or "state"
+
+
+def _capture_state_failure(
+    code: str,
+    failed_step: str,
+    result: Dict[str, Any],
+    package_name: str,
+    component_name: str,
+    controller_name: Optional[str],
+    page_index: Optional[int],
+    page_name: Optional[str],
+    save_name: str,
+    device_name: Optional[str],
+    steps: list
+) -> str:
+    return _json_result({
+        "status": "error",
+        "code": code,
+        "failed_step": failed_step,
+        "message": result.get("error", "未知错误"),
+        "package_name": package_name,
+        "component_name": component_name,
+        "controller_name": controller_name,
+        "page_index": page_index,
+        "page_name": page_name,
+        "device_name": device_name,
+        "save_name": save_name,
+        "steps": steps,
+    })
 
 
 def _get_controller_saved_selected_from_xml(package_name: str, component_name: str) -> Dict[str, int]:

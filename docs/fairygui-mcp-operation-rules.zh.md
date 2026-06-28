@@ -161,6 +161,12 @@ MCP 操作时应把这些尺寸区分为不同字段或不同上下文。校验�
 4. 用 `fg_editor_preview` 或 `fg_editor_start_test` 预览。
 5. 用截图工具记录编辑器画布或预览结果，便于人工确认。
 
+编辑器定位与截图验收：
+
+- `fg_editor_capture_state` 的中文定位是“截图验收编排工具”。它会按顺序打开组件、启动 F5 预览、按 `controller_name + page_index/page_name` 切换状态并截图，返回包含 `screenshot_path` 的 JSON。需要证明某个控制器状态可见时，优先使用它，而不是手工串多次命令。
+- `fg_editor_select_node` 的中文定位是“节点定位工具”。它支持按 `name`、`id` 或 `path` 选中当前组件里的节点；路径使用斜杠，例如 `Panel/title`。它能更新画布 selection，但 FairyEditor 的右侧检查器面板是否同步仍受私有 API 限制。
+- `fg_editor_jump_resource` 的中文定位是“资源跳转工具”。它支持按 `resource_name`、`resource_id` 或 `resource_path` 三选一定位包内资源。组件资源最可靠；图片、字体等非组件资源是否产生可见跳转取决于 FairyEditor 内部文档支持，必须读取返回 JSON 的 `jumped` 和 `warning`。
+
 如果编辑器连接不可用：
 
 - 可以退回文件系统解析和 XML 校验。
