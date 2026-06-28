@@ -1,7 +1,9 @@
 """组件操作工具"""
 
+import difflib
 import json
 import re
+import time
 from pathlib import Path
 from typing import Optional, Any, Dict, List, Tuple
 from fastmcp import FastMCP
@@ -17,6 +19,30 @@ NAME_PREFIXES = {
     "graph": ("graph_",),
     "group": ("grp_", "group_"),
 }
+
+PATCH_ALLOWED_ATTRS = {
+    "text",
+    "xy",
+    "size",
+    "src",
+    "url",
+    "font",
+    "fontSize",
+    "color",
+    "align",
+    "vAlign",
+    "visible",
+    "alpha",
+    "rotation",
+}
+
+
+class ComponentPatchError(Exception):
+    def __init__(self, code: str, message: str, **details: Any):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = details
 
 
 def _json(data: Dict[str, Any]) -> str:
@@ -517,6 +543,181 @@ def _format_batch_report(package_name: str, results: List[Dict[str, Any]], headi
     return "\n".join(lines)
 
 
+def _patch_error(code: str, message: str, **details: Any) -> ComponentPatchError:
+    return ComponentPatchError(code, message, **details)
+
+
+def _load_patch_operations(operations_json: str) -> List[Dict[str, Any]]:
+    try:
+        operations = json.loads(operations_json)
+    except json.JSONDecodeError as e:
+        raise _patch_error("INVALID_OPERATIONS_JSON", str(e))
+    if not isinstance(operations, list) or not operations:
+        raise _patch_error("INVALID_OPERATIONS", "operations_json 必须是非空 JSON 数组")
+    for index, operation in enumerate(operations):
+        if not isinstance(operation, dict):
+            raise _patch_error("INVALID_OPERATION", "每个 operation 必须是对象", index=index)
+    return operations
+
+
+def _serialize_component_xml(root: ET.Element) -> str:
+    ET.indent(root, space="  ")
+    xml_body = ET.tostring(root, encoding="unicode", short_empty_elements=True)
+    return '<?xml version="1.0" encoding="utf-8"?>\n' + xml_body.replace(" />", "/>") + "\n"
+
+
+def _component_diff(old_xml: str, new_xml: str, component_path: Path) -> str:
+    return "".join(difflib.unified_diff(
+        old_xml.splitlines(keepends=True),
+        new_xml.splitlines(keepends=True),
+        fromfile=str(component_path),
+        tofile=str(component_path),
+    ))
+
+
+def _iter_nodes_with_path(root: ET.Element) -> List[Tuple[ET.Element, str]]:
+    display_list = root.find("displayList")
+    if display_list is None:
+        return []
+
+    result: List[Tuple[ET.Element, str]] = []
+
+    def visit(parent: ET.Element, prefix: str = "") -> None:
+        for child in list(parent):
+            token = child.get("name") or child.get("id") or child.tag
+            path = f"{prefix}/{token}" if prefix else token
+            result.append((child, path))
+            visit(child, path)
+
+    visit(display_list)
+    return result
+
+
+def _find_patch_node(root: ET.Element, selector: Dict[str, Any]) -> ET.Element:
+    if not isinstance(selector, dict):
+        raise _patch_error("INVALID_SELECTOR", "selector 必须是对象")
+    by = selector.get("by", "id")
+    value = str(selector.get("value", "")).strip()
+    if by not in {"id", "name", "path"}:
+        raise _patch_error("INVALID_SELECTOR", "selector.by 只支持 id、name、path", by=by)
+    if not value:
+        raise _patch_error("INVALID_SELECTOR", "selector.value 不能为空", by=by)
+
+    for node, path in _iter_nodes_with_path(root):
+        if by == "id" and node.get("id", "") == value:
+            return node
+        if by == "name" and node.get("name", "") == value:
+            return node
+        if by == "path" and path == value:
+            return node
+
+    raise _patch_error("NODE_NOT_FOUND", f"未找到节点：{value}", selector=selector)
+
+
+def _check_patch_attr(attr: str) -> None:
+    if attr not in PATCH_ALLOWED_ATTRS:
+        raise _patch_error(
+            "ATTRIBUTE_NOT_ALLOWED",
+            f"不允许修改属性：{attr}",
+            attr=attr,
+            allowed=sorted(PATCH_ALLOWED_ATTRS),
+        )
+
+
+def _apply_set_attr(root: ET.Element, operation: Dict[str, Any], index: int) -> Dict[str, Any]:
+    attrs = operation.get("attrs")
+    if not isinstance(attrs, dict) or not attrs:
+        raise _patch_error("INVALID_OPERATION", "set_attr 需要非空 attrs 对象", index=index)
+
+    node = _find_patch_node(root, operation.get("selector", {}))
+    before = {}
+    after = {}
+    for attr, value in attrs.items():
+        _check_patch_attr(attr)
+        before[attr] = node.get(attr, "")
+        node.set(attr, str(value))
+        after[attr] = node.get(attr, "")
+
+    return {
+        "op": "set_attr",
+        "index": index,
+        "node": {
+            "id": node.get("id", ""),
+            "name": node.get("name", ""),
+            "type": node.tag,
+        },
+        "changed": sum(1 for attr in after if before[attr] != after[attr]),
+        "before": before,
+        "after": after,
+    }
+
+
+def _apply_replace_attr(root: ET.Element, operation: Dict[str, Any], index: int) -> Dict[str, Any]:
+    attr = operation.get("attr", "")
+    old = operation.get("old")
+    new = operation.get("new")
+    tag = operation.get("tag")
+    if not attr or old is None or new is None:
+        raise _patch_error("INVALID_OPERATION", "replace_attr 需要 attr、old、new", index=index)
+    _check_patch_attr(attr)
+
+    changed_nodes = []
+    for node, path in _iter_nodes_with_path(root):
+        if tag and node.tag != tag:
+            continue
+        if node.get(attr) == str(old):
+            node.set(attr, str(new))
+            changed_nodes.append({
+                "id": node.get("id", ""),
+                "name": node.get("name", ""),
+                "type": node.tag,
+                "path": path,
+            })
+
+    return {
+        "op": "replace_attr",
+        "index": index,
+        "attr": attr,
+        "old": str(old),
+        "new": str(new),
+        "changed": len(changed_nodes),
+        "nodes": changed_nodes,
+    }
+
+
+def _apply_patch_operations(root: ET.Element, operations: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    results = []
+    for index, operation in enumerate(operations):
+        op_name = operation.get("op")
+        if op_name == "set_attr":
+            results.append(_apply_set_attr(root, operation, index))
+        elif op_name == "replace_attr":
+            results.append(_apply_replace_attr(root, operation, index))
+        else:
+            raise _patch_error("UNSUPPORTED_OPERATION", f"不支持的操作：{op_name}", index=index)
+    return results
+
+
+def _write_component_xml(component_path: Path, xml_content: str) -> None:
+    tmp_path = component_path.with_suffix(component_path.suffix + ".tmp")
+    tmp_path.write_text(xml_content, encoding="utf-8", newline="\n")
+    ET.parse(tmp_path)
+    tmp_path.replace(component_path)
+
+
+def _make_component_backup(component_path: Path, original_xml: str) -> Path:
+    backup_dir = component_path.parent / ".mcp_backups"
+    backup_dir.mkdir(exist_ok=True)
+    timestamp = int(time.time() * 1000)
+    backup_path = backup_dir / f"{component_path.name}.{timestamp}.bak"
+    backup_path.write_text(original_xml, encoding="utf-8", newline="\n")
+    return backup_path
+
+
+def _rollback_component(component_path: Path, backup_path: Path) -> None:
+    component_path.write_text(backup_path.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+
+
 def register(mcp: FastMCP, project_root: Path, ui_project_path: Path):
     """注册组件操作工具"""
 
@@ -882,6 +1083,137 @@ def register(mcp: FastMCP, project_root: Path, ui_project_path: Path):
     #         return f"XML 格式错误：{str(e)}"
     #     except Exception as e:
     #         return f"写入错误：{str(e)}"
+
+    @mcp.tool()
+    def fg_patch_component(
+        package_name: str,
+        component_name: str,
+        operations_json: str,
+        apply: bool = False,
+        create_backup: bool = True,
+        rollback_on_new_errors: bool = True,
+    ) -> str:
+        """安全补丁式修改组件 XML
+
+        中文定位：组件安全补丁工具。
+        英文技术名：fg_patch_component。
+        用途：在默认 dry-run 下生成 diff；显式 apply=True 时才写入。写入前创建备份，
+        写入后重新解析 XML 并运行组件校验；如果新增错误且开启 rollback_on_new_errors，
+        会恢复备份并返回结构化错误。
+
+        operations_json 示例：
+        [
+          {
+            "op": "set_attr",
+            "selector": {"by": "id", "value": "n1"},
+            "attrs": {"text": "标题", "xy": "10,20", "size": "120,40"}
+          },
+          {
+            "op": "replace_attr",
+            "attr": "src",
+            "old": "old_img",
+            "new": "new_img"
+          }
+        ]
+        """
+        backup_path = None
+        try:
+            operations = _load_patch_operations(operations_json)
+            resolved = _resolve_component(ui_project_path, package_name, component_name)
+            component_path = resolved["path"]
+            original_xml = resolved["xml"]
+            root = ET.fromstring(original_xml)
+            before_validation = _validate_component(ui_project_path, package_name, component_name)
+
+            operation_results = _apply_patch_operations(root, operations)
+            new_xml = _serialize_component_xml(root)
+            ET.fromstring(new_xml)
+            diff = _component_diff(original_xml, new_xml, component_path)
+
+            base_result = {
+                "status": "success",
+                "package": package_name,
+                "component": component_name.replace(".xml", ""),
+                "component_path": str(component_path),
+                "dry_run": not apply,
+                "applied": False,
+                "operation_count": len(operation_results),
+                "operations": operation_results,
+                "diff": diff,
+            }
+
+            if not apply:
+                return _json(base_result)
+
+            if not diff:
+                base_result["dry_run"] = False
+                base_result["validation"] = before_validation
+                return _json(base_result)
+
+            if create_backup:
+                backup_path = _make_component_backup(component_path, original_xml)
+                base_result["backup_path"] = str(backup_path)
+
+            _write_component_xml(component_path, new_xml)
+
+            after_validation = _validate_component(ui_project_path, package_name, component_name)
+            before_errors = set(before_validation.get("errors", []))
+            after_errors = set(after_validation.get("errors", []))
+            new_errors = sorted(after_errors - before_errors)
+
+            if new_errors and rollback_on_new_errors and backup_path:
+                _rollback_component(component_path, backup_path)
+                return _json({
+                    "status": "error",
+                    "code": "VALIDATION_FAILED_ROLLED_BACK",
+                    "message": "写入后组件校验出现新增错误，已回滚到备份",
+                    "package": package_name,
+                    "component": component_name.replace(".xml", ""),
+                    "component_path": str(component_path),
+                    "backup_path": str(backup_path),
+                    "new_errors": new_errors,
+                    "validation_before": before_validation,
+                    "validation_after": after_validation,
+                    "diff": diff,
+                })
+
+            base_result["applied"] = True
+            base_result["dry_run"] = False
+            base_result["validation"] = after_validation
+            if new_errors:
+                base_result["new_errors"] = new_errors
+            return _json(base_result)
+
+        except ComponentPatchError as e:
+            return _json({
+                "status": "error",
+                "code": e.code,
+                "message": e.message,
+                **e.details,
+            })
+        except Exception as e:
+            if backup_path:
+                try:
+                    _rollback_component(Path(component_path), backup_path)
+                    return _json({
+                        "status": "error",
+                        "code": "WRITE_FAILED_ROLLED_BACK",
+                        "message": str(e),
+                        "backup_path": str(backup_path),
+                    })
+                except Exception as rollback_error:
+                    return _json({
+                        "status": "error",
+                        "code": "WRITE_FAILED_ROLLBACK_FAILED",
+                        "message": str(e),
+                        "rollback_error": str(rollback_error),
+                        "backup_path": str(backup_path),
+                    })
+            return _json({
+                "status": "error",
+                "code": "PATCH_COMPONENT_FAILED",
+                "message": str(e),
+            })
 
     @mcp.tool()
     def fg_validate_component(package_name: str, component_name: str) -> str:

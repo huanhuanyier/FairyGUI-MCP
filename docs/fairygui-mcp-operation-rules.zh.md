@@ -153,6 +153,13 @@ MCP 操作时应把这些尺寸区分为不同字段或不同上下文。校验�
 4. 图片输入位优先使用 loader，不用 graph 伪装图片槽位。
 5. 缺正式资源时，使用醒目的红色占位资源或红色占位图形，并明确标记为调试/缺资源信号。
 
+谨慎写入规则：
+
+- `fg_patch_component` 的中文定位是“组件安全补丁工具”。它不是整文件覆盖工具，只接受结构化 `operations_json`。
+- 默认必须先用 `apply=False` 做 dry-run，读取返回 JSON 里的 `diff`、`operations` 和 `operation_count`，确认修改范围只包含目标节点。
+- 只有确认 diff 后，才允许用 `apply=True` 写入。写入时工具会创建 `.mcp_backups/` 备份，写后重新解析 XML 并执行组件校验；如果出现新增错误，默认会回滚并返回 `VALIDATION_FAILED_ROLLED_BACK`。
+- 当前 V1 支持两类操作：`set_attr` 修改单个节点属性；`replace_attr` 批量替换属性值。允许修改的属性集中在文本、坐标、尺寸、字体、颜色和资源引用，不能任意改 XML 结构。
+
 创建或修改组件后：
 
 1. 用 `fg_validate_component` 校验组件 XML。

@@ -65,6 +65,7 @@ AI 助手可以浏览 UI 资源、打开和预览组件、截图验证、切换�
 | `fg_validate_component` | 增强组件校验（缺图、断链、命名、九宫格、控制器状态） |
 | `fg_validate_package` | 包级批量校验 |
 | `fg_batch_check` | 检查一个包内的多个指定组件 |
+| `fg_patch_component` | 安全补丁式修改组件 XML（默认 dry-run diff；apply 时备份、校验、回滚） |
 
 ### 编辑器交互
 
@@ -471,7 +472,7 @@ Open FairyGUI editor and look for `[MCPBridge] Plugin started` in the console.
 
 Call `fg_editor_status` — you should see "Editor: Running, Plugin communication: OK".
 
-## Available Tools (36)
+## Available Tools (37)
 
 | Tool | Description |
 |------|-------------|
@@ -488,6 +489,7 @@ Call `fg_editor_status` — you should see "Editor: Running, Plugin communicatio
 | `fg_validate_component` | Validate against best practices |
 | `fg_validate_package` | Validate every component in a package |
 | `fg_batch_check` | Validate selected components in a package |
+| `fg_patch_component` | Patch component XML with dry-run diff, backup, validation, and rollback |
 | `fg_move_resource` | Move or rename resource |
 | `fg_delete_resource` | Delete resource (with reference check) |
 | `fg_editor_status` | Check editor status |
