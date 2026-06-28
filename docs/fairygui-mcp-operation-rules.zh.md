@@ -61,9 +61,21 @@
 
 公共基础组件应优先放入公共包，例如 `Common`。业务系统包应只承载本系统页面和本系统私有模板。设计参考包，例如 `ADesign`，只作为效果图、参考图、标注图存放地，不应当作为运行时组件包。
 
-## 系统包初始化脚本
+## 系统包初始化
 
-当当前 MCP 工具没有暴露稳定的新建 FairyGUI 包能力时，可以使用项目流水线脚本先完成文件级系统包初始化：
+优先使用 FairyGUI MCP 的稳定新建包工具：
+
+```text
+fg_create_package(
+  package_name="SearchStreet",
+  display_name="搜索街区",
+  package_id="pkgsearch"
+)
+```
+
+`fg_create_package` 的中文定位是“稳定新建包工具”。它会按系统边界创建 `assets/<package>/`、`Com/`、`wm_res/`、`res/`、`old_res/` 和初始 `package.xml`，登记稳定包 ID，并向 MCPBridge 通信目录排队一次编辑器 reload 命令。
+
+如果 MCP 连接不可用，或需要在无编辑器环境下做文件级 fallback，可以使用项目流水线脚本：
 
 ```powershell
 python scripts/fairygui_system_package_pipeline.py `
@@ -72,16 +84,16 @@ python scripts/fairygui_system_package_pipeline.py `
   --display-name 搜索街区
 ```
 
-这个脚本的中文定位是“系统包初始化器”，英文技术名是 `fairygui_system_package_pipeline.py`。它的作用是按系统边界创建 `assets/<package>/`、`Com/`、`wm_res/`、`res/`、`old_res/` 和初始 `package.xml`。
+这个脚本的中文定位是“系统包初始化器”，英文技术名是 `fairygui_system_package_pipeline.py`。它的作用也是按系统边界创建 `assets/<package>/`、`Com/`、`wm_res/`、`res/`、`old_res/` 和初始 `package.xml`，但它不经过 MCP 工具层。
 
-脚本只代表文件级初始化成功，不代表 FairyGUI 编辑器已经真实识别、刷新、打开或预览该包。运行脚本后仍必须继续执行编辑器级验证：刷新项目或包、校验组件 XML、打开目标页面组件、预览并截图。
+无论使用 `fg_create_package` 还是脚本，都只代表文件级初始化和刷新命令排队成功，不代表 FairyGUI 编辑器已经真实识别、刷新、打开或预览该包。运行后仍必须继续执行编辑器级验证：刷新项目或包、校验组件 XML、打开目标页面组件、预览并截图。
 
 执行约束：
 
 - 新系统页必须先判定系统归属，再决定包名。
-- 脚本默认拒绝覆盖已有包；需要重写已有包的 `package.xml` 时必须显式传入 `--overwrite`。
+- `fg_create_package` 和脚本默认都拒绝覆盖已有包；需要重写已有包的 `package.xml` 时必须显式传入 `overwrite` / `--overwrite`。
+- 新包 ID 必须稳定、可追踪、不可与已有包重复。能显式给出 `package_id` 时优先显式给出。
 - 新包内全屏页面组件仍放包根目录，私有组件放 `Com/`，正式替换资源放 `wm_res/`。
-- 如果后续 MCP 暴露稳定的 `fg_create_package` 能力，应优先使用编辑器/MCP 原生建包，并保留脚本作为无编辑器连接时的文件级 fallback。
 
 ## 资源事实源
 

@@ -3,17 +3,62 @@
 import json
 import os
 import random
+import re
 import string
 import shutil
 import time
 import uuid
 from pathlib import Path
-from typing import Optional, Tuple, List
+from typing import Optional, Tuple, List, Dict, Any
 from fastmcp import FastMCP
 import xml.etree.ElementTree as ET
 
 
 # ---------- 私有工具函数 ----------
+
+SAFE_PACKAGE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+SAFE_PACKAGE_ID = re.compile(r"^[A-Za-z0-9_]{1,32}$")
+REQUIRED_PACKAGE_DIRS = ("Com", "wm_res", "res", "old_res")
+
+
+def _json_result(data: Dict[str, Any]) -> str:
+    """返回稳定 JSON 文本，方便 AI 和自动化脚本解析。"""
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def _package_id_for(package_name: str) -> str:
+    """为新包生成稳定 ID，避免随机值导致后续引用不可追踪。"""
+    normalized = re.sub(r"[^a-z0-9]", "", package_name.lower())
+    return f"pkg{normalized}00000"[:8]
+
+
+def _find_existing_package_id(ui_project_path: Path, package_id: str, except_package: str = "") -> Optional[str]:
+    assets_dir = ui_project_path / "assets"
+    if not assets_dir.exists():
+        return None
+    for pkg_dir in assets_dir.iterdir():
+        if not pkg_dir.is_dir() or pkg_dir.name == except_package:
+            continue
+        package_xml = pkg_dir / "package.xml"
+        if not package_xml.exists():
+            continue
+        try:
+            root = ET.parse(package_xml).getroot()
+        except ET.ParseError:
+            continue
+        if root.get("id", "") == package_id:
+            return pkg_dir.name
+    return None
+
+
+def _build_package_tree(package_id: str, display_name: Optional[str]) -> ET.ElementTree:
+    root = ET.Element("packageDescription")
+    root.set("id", package_id)
+    if display_name:
+        root.set("name", display_name)
+    ET.SubElement(root, "resources")
+    ET.SubElement(root, "publish").set("name", "")
+    return ET.ElementTree(root)
 
 def _parse_package_xml(pkg_dir: Path) -> Tuple[ET.ElementTree, ET.Element, ET.Element]:
     """解析 package.xml，返回 (tree, root, resources)。
@@ -113,20 +158,20 @@ _TYPE_EXTENSIONS = {
 _bridge_path: Path = None
 
 
-def _send_reload_command(package_name: str) -> None:
+def _send_reload_command(package_name: str) -> Optional[Path]:
     """发送 reload 命令到编辑器，刷新指定包的资源。
 
     操作文件（移动/删除）后编辑器不会自动感知变化，
     需要通过 IPC 发送 reload 命令触发编辑器刷新。
     """
     if not _bridge_path:
-        return
+        return None
 
     commands_dir = _bridge_path / "commands"
     try:
         commands_dir.mkdir(parents=True, exist_ok=True)
     except Exception:
-        return
+        return None
 
     cmd_id = f"auto_reload_{uuid.uuid4().hex[:8]}"
     cmd_file = commands_dir / f"{cmd_id}.json"
@@ -139,14 +184,129 @@ def _send_reload_command(package_name: str) -> None:
         }
         with open(cmd_file, "w", encoding="utf-8") as f:
             json.dump(cmd, f, ensure_ascii=False)
+        return cmd_file
     except Exception:
-        pass
+        return None
 
 
 def register(mcp: FastMCP, project_root: Path, ui_project_path: Path, bridge_path: Path):
     """注册文件管理工具"""
     global _bridge_path
     _bridge_path = bridge_path
+
+    @mcp.tool()
+    def fg_create_package(
+        package_name: str,
+        display_name: Optional[str] = None,
+        package_id: Optional[str] = None,
+        overwrite: bool = False,
+    ) -> str:
+        """稳定新建 FairyGUI 包
+
+        中文定位：稳定新建包工具。
+        英文技术名：fg_create_package。
+        用途：按系统边界创建 `assets/<package>/`、基础文件夹和 `package.xml`，
+        并向编辑器桥接目录排队一次 reload 命令。
+
+        Args:
+            package_name: 新包目录名，必须匹配 [A-Za-z][A-Za-z0-9_]*
+            display_name: 面向策划/美术阅读的中文显示名，可选
+            package_id: 稳定包 ID，可选；不传时按包名生成确定性 ID
+            overwrite: 是否允许重写已有包的 package.xml，默认 False
+
+        Returns:
+            JSON 文本，包含创建路径、包 ID、基础目录和 reload 命令路径。
+        """
+        if not SAFE_PACKAGE_NAME.fullmatch(package_name):
+            return _json_result({
+                "status": "error",
+                "code": "INVALID_PACKAGE_NAME",
+                "message": "package_name must match [A-Za-z][A-Za-z0-9_]*",
+                "package_name": package_name,
+            })
+
+        assets_dir = ui_project_path / "assets"
+        if not assets_dir.is_dir():
+            return _json_result({
+                "status": "error",
+                "code": "INVALID_PROJECT_ROOT",
+                "message": f"assets directory not found: {assets_dir}",
+                "expected": str(assets_dir),
+            })
+
+        if not list(ui_project_path.glob("*.fairy")):
+            return _json_result({
+                "status": "error",
+                "code": "INVALID_PROJECT_ROOT",
+                "message": f"missing .fairy project file in {ui_project_path}",
+                "expected": str(ui_project_path / "*.fairy"),
+            })
+
+        final_package_id = package_id or _package_id_for(package_name)
+        if not SAFE_PACKAGE_ID.fullmatch(final_package_id):
+            return _json_result({
+                "status": "error",
+                "code": "INVALID_PACKAGE_ID",
+                "message": "package_id must match [A-Za-z0-9_]{1,32}",
+                "package_id": final_package_id,
+            })
+
+        existing_package = _find_existing_package_id(
+            ui_project_path,
+            final_package_id,
+            except_package=package_name if overwrite else "",
+        )
+        if existing_package:
+            return _json_result({
+                "status": "error",
+                "code": "PACKAGE_ID_ALREADY_EXISTS",
+                "message": f"package_id already used by package: {existing_package}",
+                "package_id": final_package_id,
+                "existing_package": existing_package,
+            })
+
+        package_dir = assets_dir / package_name
+        package_xml = package_dir / "package.xml"
+        if package_dir.exists() and not overwrite:
+            return _json_result({
+                "status": "error",
+                "code": "PACKAGE_ALREADY_EXISTS",
+                "message": f"FairyGUI package already exists: {package_dir}",
+                "package_name": package_name,
+                "package_dir": str(package_dir),
+            })
+
+        try:
+            package_dir.mkdir(parents=True, exist_ok=True)
+            created_dirs = []
+            for dirname in REQUIRED_PACKAGE_DIRS:
+                child = package_dir / dirname
+                child.mkdir(exist_ok=True)
+                created_dirs.append(child)
+
+            tree = _build_package_tree(final_package_id, display_name)
+            _write_package_xml(package_dir, tree)
+        except Exception as e:
+            return _json_result({
+                "status": "error",
+                "code": "PACKAGE_CREATE_FAILED",
+                "message": str(e),
+                "package_name": package_name,
+                "package_dir": str(package_dir),
+            })
+
+        reload_command = _send_reload_command(package_name)
+        return _json_result({
+            "status": "success",
+            "package_name": package_name,
+            "display_name": display_name or "",
+            "package_id": final_package_id,
+            "package_dir": str(package_dir),
+            "package_xml": str(package_xml),
+            "created_dirs": [str(path) for path in created_dirs],
+            "editor_reload_queued": reload_command is not None,
+            "reload_command": str(reload_command) if reload_command else "",
+        })
 
     # ========== fg_create_resource 已暂时禁用 ==========
     # @mcp.tool()

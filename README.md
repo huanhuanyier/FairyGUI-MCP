@@ -49,6 +49,7 @@ AI 助手可以浏览 UI 资源、打开和预览组件、截图验证、切换�
 | `fg_get_package_info` | 获取包详情（组件/图片/字体/文件夹列表） |
 | `fg_list_resources` | 按类型过滤列出包内资源 |
 | `fg_search_component` | 跨包模糊搜索组件 |
+| `fg_create_package` | 稳定新建 FairyGUI 包（创建基础目录、`package.xml`、稳定包 ID，并触发编辑器刷新） |
 | `fg_move_resource` | 移动或重命名包内资源 |
 | `fg_delete_resource` | 删除资源（自动扫描引用，支持强制删除） |
 
@@ -58,7 +59,12 @@ AI 助手可以浏览 UI 资源、打开和预览组件、截图验证、切换�
 |------|------|
 | `fg_read_component` | 读取组件原始 XML 内容 |
 | `fg_parse_component` | 解析 XML 为结构化自然语言描述（含控制器、Gear、Relation、动画） |
-| `fg_validate_component` | 验证组件规范（XML 格式、属性完整性、命名规范、ID 唯一性） |
+| `fg_component_tree` | 返回机器可读 UI 树（尺寸、节点、属性、Gear、Relation、动效、资源引用） |
+| `fg_component_controllers` | 返回控制器、页面、默认状态和 Gear 绑定 |
+| `fg_component_refs` | 解析图片、组件、字体、loader 和缺失引用 |
+| `fg_validate_component` | 增强组件校验（缺图、断链、命名、九宫格、控制器状态） |
+| `fg_validate_package` | 包级批量校验 |
+| `fg_batch_check` | 检查一个包内的多个指定组件 |
 
 ### 编辑器交互
 
@@ -461,7 +467,7 @@ Open FairyGUI editor and look for `[MCPBridge] Plugin started` in the console.
 
 Call `fg_editor_status` — you should see "Editor: Running, Plugin communication: OK".
 
-## Available Tools (22)
+## Available Tools (33)
 
 | Tool | Description |
 |------|-------------|
@@ -469,9 +475,15 @@ Call `fg_editor_status` — you should see "Editor: Running, Plugin communicatio
 | `fg_get_package_info` | Get detailed package info |
 | `fg_list_resources` | List resources by type |
 | `fg_search_component` | Search components across packages |
+| `fg_create_package` | Create a stable FairyGUI package with required folders and package.xml |
 | `fg_read_component` | Read component XML |
 | `fg_parse_component` | Parse to structured description |
+| `fg_component_tree` | Return a machine-readable UI tree |
+| `fg_component_controllers` | Return controllers, pages, defaults, and gear bindings |
+| `fg_component_refs` | Return component resource references and missing references |
 | `fg_validate_component` | Validate against best practices |
+| `fg_validate_package` | Validate every component in a package |
+| `fg_batch_check` | Validate selected components in a package |
 | `fg_move_resource` | Move or rename resource |
 | `fg_delete_resource` | Delete resource (with reference check) |
 | `fg_editor_status` | Check editor status |
@@ -484,6 +496,7 @@ Call `fg_editor_status` — you should see "Editor: Running, Plugin communicatio
 | `fg_editor_capture_preview` | Capture preview screenshot |
 | `fg_editor_screenshot` | Capture editor/canvas screenshot |
 | `fg_editor_get_selection` | Get selected elements |
+| `fg_editor_select_element` | Select an element on the editor canvas |
 | `fg_editor_list_controllers` | List controllers with pages |
 | `fg_editor_switch_controller` | Switch controller page |
 | `fg_editor_save` | Save component |
@@ -491,7 +504,6 @@ Call `fg_editor_status` — you should see "Editor: Running, Plugin communicatio
 | `fg_editor_publish_package` | Publish a package |
 | `fg_editor_publish_all` | Publish all packages |
 | `fg_editor_reload_plugin` | Hot-reload command handler |
-| `fg_editor_reload_all_plugins` | Reload all plugins |
 
 ## Contributing
 
