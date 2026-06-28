@@ -1,9 +1,520 @@
 """组件操作工具"""
 
+import json
+import re
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Any, Dict, List, Tuple
 from fastmcp import FastMCP
 import xml.etree.ElementTree as ET
+
+
+NAME_PREFIXES = {
+    "image": ("img_",),
+    "text": ("txt_", "text_"),
+    "loader": ("loader_", "lod_"),
+    "component": ("com_", "Com_", "btn_", "bar_", "item_", "card_", "icon_", "mc_"),
+    "list": ("lst_", "list_"),
+    "graph": ("graph_",),
+    "group": ("grp_", "group_"),
+}
+
+
+def _json(data: Dict[str, Any]) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def _split_csv(value: str) -> List[str]:
+    if not value:
+        return []
+    return [item for item in value.split(",") if item != ""]
+
+
+def _parse_int(value: Optional[str], default: int = 0) -> int:
+    if value is None or value == "":
+        return default
+    try:
+        return int(float(value))
+    except ValueError:
+        return default
+
+
+def _parse_pair(value: str, default: Tuple[int, int] = (0, 0)) -> List[int]:
+    if not value:
+        return [default[0], default[1]]
+    parts = value.split(",")
+    if len(parts) < 2:
+        return [default[0], default[1]]
+    return [_parse_int(parts[0], default[0]), _parse_int(parts[1], default[1])]
+
+
+def _resource_path(pkg_dir: Path, resource: Dict[str, Any]) -> Path:
+    rel = resource.get("path", "/").replace("\\", "/").strip("/")
+    name = resource.get("name", "")
+    return pkg_dir / rel / name if rel else pkg_dir / name
+
+
+def _resource_public(resource: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not resource:
+        return None
+    public = {
+        "type": resource.get("type", ""),
+        "id": resource.get("id", ""),
+        "name": resource.get("name", ""),
+        "path": resource.get("path", "/"),
+        "exported": resource.get("exported", False),
+    }
+    for key in ("width", "height", "scale9grid"):
+        if resource.get(key) not in (None, ""):
+            public[key] = resource[key]
+    return public
+
+
+def _load_package_index(ui_project_path: Path, package_name: str) -> Dict[str, Any]:
+    pkg_dir = ui_project_path / "assets" / package_name
+    package_xml = pkg_dir / "package.xml"
+
+    if not pkg_dir.exists():
+        raise FileNotFoundError(f"包不存在：{package_name}")
+    if not package_xml.exists():
+        raise FileNotFoundError(f"package.xml 不存在：{package_xml}")
+
+    tree = ET.parse(package_xml)
+    root = tree.getroot()
+    resources_elem = root.find("resources")
+
+    resources: List[Dict[str, Any]] = []
+    by_id: Dict[str, Dict[str, Any]] = {}
+    by_name: Dict[str, Dict[str, Any]] = {}
+
+    if resources_elem is not None:
+        for elem in resources_elem:
+            resource = {
+                "type": elem.tag,
+                "id": elem.get("id", ""),
+                "name": elem.get("name", ""),
+                "path": elem.get("path", "/"),
+                "exported": elem.get("exported", "false").lower() == "true",
+                "width": elem.get("width"),
+                "height": elem.get("height"),
+                "scale9grid": elem.get("scale9grid", ""),
+            }
+            resources.append(resource)
+            if resource["id"]:
+                by_id[resource["id"]] = resource
+            if resource["name"]:
+                by_name[resource["name"]] = resource
+                by_name[resource["name"].replace(".xml", "")] = resource
+
+    return {
+        "package": package_name,
+        "package_id": root.get("id", ""),
+        "pkg_dir": pkg_dir,
+        "resources": resources,
+        "by_id": by_id,
+        "by_name": by_name,
+    }
+
+
+def _resolve_resource(index: Dict[str, Any], value: str) -> Optional[Dict[str, Any]]:
+    if not value:
+        return None
+    return index["by_id"].get(value) or index["by_name"].get(value)
+
+
+def _resolve_component(ui_project_path: Path, package_name: str, component_name: str) -> Dict[str, Any]:
+    index = _load_package_index(ui_project_path, package_name)
+    pkg_dir = index["pkg_dir"]
+    normalized = component_name.replace(".xml", "")
+    resource = None
+
+    for candidate in index["resources"]:
+        if candidate["type"] != "component":
+            continue
+        candidate_name = candidate["name"].replace(".xml", "")
+        if candidate_name == normalized:
+            resource = candidate
+            break
+
+    possible_paths: List[Path] = []
+    if resource:
+        possible_paths.append(_resource_path(pkg_dir, resource))
+    possible_paths.extend([
+        pkg_dir / f"{normalized}.xml",
+        pkg_dir / "Items" / f"{normalized}.xml",
+        pkg_dir / "control" / f"{normalized}.xml",
+        pkg_dir / "Com" / f"{normalized}.xml",
+    ])
+
+    for path in possible_paths:
+        if path.exists():
+            return {
+                "index": index,
+                "resource": resource,
+                "path": path,
+                "xml": path.read_text(encoding="utf-8"),
+            }
+
+    raise FileNotFoundError(f"组件不存在：{package_name}/{component_name}")
+
+
+def _parse_pages(controller: ET.Element) -> List[Dict[str, Any]]:
+    pages = _split_csv(controller.get("pages", ""))
+    result = []
+    for pos in range(0, len(pages), 2):
+        if pos + 1 >= len(pages):
+            continue
+        result.append({
+            "index": pos // 2,
+            "id": pages[pos],
+            "name": pages[pos + 1],
+        })
+
+    for remark in controller.findall("remark"):
+        page = remark.get("page", "")
+        value = remark.get("value", "")
+        for item in result:
+            if item["id"] == page or str(item["index"]) == page:
+                item["remark"] = value
+    return result
+
+
+def _parse_controllers(root: ET.Element) -> List[Dict[str, Any]]:
+    controllers = []
+    for ctrl in root.findall("controller"):
+        controllers.append({
+            "name": ctrl.get("name", ""),
+            "alias": ctrl.get("alias", ""),
+            "exported": ctrl.get("exported", "false").lower() == "true",
+            "selected": _parse_int(ctrl.get("selected"), 0),
+            "pages": _parse_pages(ctrl),
+            "actions": [dict(action.attrib) for action in ctrl.findall("action")],
+        })
+    return controllers
+
+
+def _parse_transitions(root: ET.Element) -> List[Dict[str, Any]]:
+    transitions = []
+    for transition in root.findall("transition"):
+        items = []
+        for item in transition.findall("item"):
+            items.append({
+                "time": _parse_int(item.get("time"), 0),
+                "type": item.get("type", ""),
+                "target": item.get("target", ""),
+                "tween": item.get("tween", "false").lower() == "true",
+                "duration": _parse_int(item.get("duration"), 0),
+            })
+        transitions.append({
+            "name": transition.get("name", ""),
+            "autoPlay": transition.get("autoPlay", "false").lower() == "true",
+            "frameRate": _parse_int(transition.get("frameRate"), 24),
+            "items": items,
+        })
+    return transitions
+
+
+def _parse_loader_url(url: str) -> Dict[str, str]:
+    if not url.startswith("ui://"):
+        return {"raw": url, "package_id": "", "resource_id": url}
+    payload = url[5:]
+    if "/" in payload:
+        package_id, resource_id = payload.rsplit("/", 1)
+        return {"raw": url, "package_id": package_id, "resource_id": resource_id}
+    if len(payload) <= 8:
+        return {"raw": url, "package_id": "", "resource_id": payload}
+    return {
+        "raw": url,
+        "package_id": payload[:-5],
+        "resource_id": payload[-5:],
+    }
+
+
+def _node_resource(index: Dict[str, Any], elem: ET.Element) -> Optional[Dict[str, Any]]:
+    if elem.tag in ("image", "component"):
+        return _resource_public(_resolve_resource(index, elem.get("src", "")))
+    if elem.tag == "loader":
+        parsed = _parse_loader_url(elem.get("url", ""))
+        if parsed["package_id"] in ("", index["package_id"]):
+            return _resource_public(_resolve_resource(index, parsed["resource_id"]))
+    if elem.tag == "text":
+        return _resource_public(_resolve_resource(index, elem.get("font", "")))
+    return None
+
+
+def _parse_gears(elem: ET.Element) -> List[Dict[str, Any]]:
+    gears = []
+    for child in elem:
+        if not child.tag.startswith("gear"):
+            continue
+        gears.append({
+            "gear_type": child.tag,
+            "controller": child.get("controller", ""),
+            "pages": _split_csv(child.get("pages", "")),
+            "values": _split_csv(child.get("values", "")),
+            "default": child.get("default", ""),
+        })
+    return gears
+
+
+def _parse_relations(elem: ET.Element) -> List[Dict[str, str]]:
+    return [
+        {
+            "target": rel.get("target", ""),
+            "sidePair": rel.get("sidePair", ""),
+        }
+        for rel in elem.findall("relation")
+    ]
+
+
+def _parse_nodes(root: ET.Element, index: Dict[str, Any]) -> List[Dict[str, Any]]:
+    display_list = root.find("displayList")
+    if display_list is None:
+        return []
+
+    nodes = []
+    for elem in display_list:
+        attrs = dict(elem.attrib)
+        for key in ("id", "name", "xy", "size"):
+            attrs.pop(key, None)
+        nodes.append({
+            "type": elem.tag,
+            "id": elem.get("id", ""),
+            "name": elem.get("name", ""),
+            "xy": _parse_pair(elem.get("xy", "0,0")),
+            "size": _parse_pair(elem.get("size", "0,0")),
+            "attributes": attrs,
+            "resource": _node_resource(index, elem),
+            "gears": _parse_gears(elem),
+            "relations": _parse_relations(elem),
+        })
+    return nodes
+
+
+def _component_tree(ui_project_path: Path, package_name: str, component_name: str) -> Dict[str, Any]:
+    resolved = _resolve_component(ui_project_path, package_name, component_name)
+    root = ET.fromstring(resolved["xml"])
+    return {
+        "package": package_name,
+        "component": component_name.replace(".xml", ""),
+        "component_path": str(resolved["path"]),
+        "resource": _resource_public(resolved["resource"]),
+        "size": _parse_pair(root.get("size", "0,0")),
+        "extention": root.get("extention", ""),
+        "pivot": root.get("pivot", ""),
+        "controllers": _parse_controllers(root),
+        "nodes": _parse_nodes(root, resolved["index"]),
+        "transitions": _parse_transitions(root),
+    }
+
+
+def _component_controller_report(ui_project_path: Path, package_name: str, component_name: str) -> Dict[str, Any]:
+    tree = _component_tree(ui_project_path, package_name, component_name)
+    gear_bindings = []
+    for node in tree["nodes"]:
+        for gear in node["gears"]:
+            gear_bindings.append({
+                "element_id": node["id"],
+                "element_name": node["name"],
+                **gear,
+            })
+    return {
+        "package": package_name,
+        "component": component_name.replace(".xml", ""),
+        "controllers": tree["controllers"],
+        "gear_bindings": gear_bindings,
+    }
+
+
+def _component_refs(ui_project_path: Path, package_name: str, component_name: str) -> Dict[str, Any]:
+    resolved = _resolve_component(ui_project_path, package_name, component_name)
+    root = ET.fromstring(resolved["xml"])
+    index = resolved["index"]
+    refs = {
+        "images": [],
+        "components": [],
+        "fonts": [],
+        "loaders": [],
+    }
+    missing = []
+
+    display_list = root.find("displayList")
+    if display_list is not None:
+        for elem in display_list:
+            node_name = elem.get("name", "")
+            if elem.tag == "image":
+                src = elem.get("src", "")
+                resource = _resolve_resource(index, src)
+                refs["images"].append({
+                    "id": src,
+                    "node": node_name,
+                    "source": "src",
+                    "resource": _resource_public(resource),
+                })
+                if src and not resource:
+                    missing.append({"kind": "image", "id": src, "node": node_name, "source": "src"})
+            elif elem.tag == "component":
+                src = elem.get("src", "")
+                resource = _resolve_resource(index, src)
+                refs["components"].append({
+                    "id": src,
+                    "node": node_name,
+                    "source": "src",
+                    "resource": _resource_public(resource),
+                })
+                if src and not resource:
+                    missing.append({"kind": "component", "id": src, "node": node_name, "source": "src"})
+            elif elem.tag == "loader":
+                url = elem.get("url", "")
+                parsed = _parse_loader_url(url)
+                resource = None
+                if parsed["package_id"] in ("", index["package_id"]):
+                    resource = _resolve_resource(index, parsed["resource_id"])
+                refs["loaders"].append({
+                    "id": parsed["resource_id"],
+                    "package_id": parsed["package_id"],
+                    "node": node_name,
+                    "source": "url",
+                    "resource": _resource_public(resource),
+                })
+                if parsed["resource_id"] and parsed["package_id"] in ("", index["package_id"]) and not resource:
+                    missing.append({"kind": "loader", "id": parsed["resource_id"], "node": node_name, "source": "url"})
+            elif elem.tag == "text":
+                font = elem.get("font", "")
+                resource = _resolve_resource(index, font)
+                if font:
+                    refs["fonts"].append({
+                        "id": font,
+                        "node": node_name,
+                        "source": "font",
+                        "resource": _resource_public(resource),
+                    })
+
+    return {
+        "package": package_name,
+        "component": component_name.replace(".xml", ""),
+        "references": refs,
+        "missing_references": missing,
+    }
+
+
+def _name_is_valid(element_type: str, name: str) -> bool:
+    if not name or re.fullmatch(r"n\d+", name):
+        return True
+    prefixes = NAME_PREFIXES.get(element_type)
+    if not prefixes:
+        return True
+    return name.startswith(prefixes)
+
+
+def _image_needs_scale9(node: Dict[str, Any]) -> bool:
+    resource = node.get("resource") or {}
+    if node.get("type") != "image" or not resource:
+        return False
+    width = _parse_int(str(resource.get("width", "")), 0)
+    height = _parse_int(str(resource.get("height", "")), 0)
+    if width <= 0 or height <= 0:
+        return False
+    node_w, node_h = node.get("size", [0, 0])
+    stretched = node_w > width or node_h > height
+    return stretched and not resource.get("scale9grid")
+
+
+def _validate_component(ui_project_path: Path, package_name: str, component_name: str) -> Dict[str, Any]:
+    tree = _component_tree(ui_project_path, package_name, component_name)
+    refs = _component_refs(ui_project_path, package_name, component_name)
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    if tree["size"] == [0, 0]:
+        errors.append("缺少或无效 size 属性")
+
+    for missing in refs["missing_references"]:
+        errors.append(f"缺失资源: {missing['kind']} {missing['id']} (node={missing['node']}, source={missing['source']})")
+
+    controller_by_name = {controller["name"]: controller for controller in tree["controllers"]}
+    for controller in tree["controllers"]:
+        if not controller["name"]:
+            errors.append("控制器缺少 name 属性")
+        page_count = len(controller["pages"])
+        if page_count == 0:
+            warnings.append(f"控制器页面为空: {controller['name']}")
+        elif controller["selected"] < 0 or controller["selected"] >= page_count:
+            errors.append(f"控制器默认页越界: {controller['name']} selected={controller['selected']} pages={page_count}")
+
+    ids = set()
+    names = set()
+    for node in tree["nodes"]:
+        node_id = node["id"]
+        node_name = node["name"]
+        if node_id:
+            if node_id in ids:
+                errors.append(f"元素 ID 重复: {node_id}")
+            ids.add(node_id)
+        if node_name:
+            if node_name in names:
+                warnings.append(f"元素名称重复: {node_name}")
+            names.add(node_name)
+        if not _name_is_valid(node["type"], node_name):
+            warnings.append(f"命名不规范: {node_name} (type={node['type']})")
+        if _image_needs_scale9(node):
+            warnings.append(f"九宫格缺失: {node_name} (resource={node['resource']['id']})")
+        for gear in node["gears"]:
+            controller_name = gear["controller"]
+            if controller_name and controller_name not in controller_by_name:
+                errors.append(f"Gear 引用不存在的控制器: {node_name}.{gear['gear_type']} -> {controller_name}")
+
+    return {
+        "package": package_name,
+        "component": component_name.replace(".xml", ""),
+        "errors": errors,
+        "warnings": warnings,
+        "issue_count": len(errors) + len(warnings),
+    }
+
+
+def _format_validation_report(result: Dict[str, Any]) -> str:
+    title = f"{result['package']}/{result['component']}"
+    lines = [f"# 组件验证报告：{title}", ""]
+    if result["errors"]:
+        lines.append("## 错误")
+        for error in result["errors"]:
+            lines.append(f"- {error}")
+        lines.append("")
+    if result["warnings"]:
+        lines.append("## 警告")
+        for warning in result["warnings"]:
+            lines.append(f"- {warning}")
+        lines.append("")
+    if result["issue_count"] == 0:
+        lines.append("## 验证通过")
+        lines.append("组件符合当前审查规则，未发现问题。")
+    return "\n".join(lines)
+
+
+def _component_names_from_package(ui_project_path: Path, package_name: str) -> List[str]:
+    index = _load_package_index(ui_project_path, package_name)
+    names = []
+    for resource in index["resources"]:
+        if resource["type"] == "component":
+            names.append(resource["name"].replace(".xml", ""))
+    return names
+
+
+def _format_batch_report(package_name: str, results: List[Dict[str, Any]], heading: str) -> str:
+    issue_count = sum(item["issue_count"] for item in results)
+    lines = [f"# {heading}: {package_name}", "", f"检查组件数: {len(results)}", f"发现 {issue_count} 个问题", ""]
+    for result in results:
+        title = f"{result['package']}/{result['component']}"
+        lines.append(f"## {title}")
+        if result["issue_count"] == 0:
+            lines.append("- 验证通过")
+        else:
+            for error in result["errors"]:
+                lines.append(f"- 错误: {error}")
+            for warning in result["warnings"]:
+                lines.append(f"- 警告: {warning}")
+        lines.append("")
+    return "\n".join(lines)
 
 
 def register(mcp: FastMCP, project_root: Path, ui_project_path: Path):
@@ -20,49 +531,8 @@ def register(mcp: FastMCP, project_root: Path, ui_project_path: Path):
         Returns:
             组件 XML 内容
         """
-        # 查找组件文件
-        pkg_dir = ui_project_path / "assets" / package_name
-        if not pkg_dir.exists():
-            return f"错误：包不存在：{package_name}"
-
-        # 尝试多种路径
-        possible_paths = [
-            pkg_dir / f"{component_name}.xml",
-            pkg_dir / "Items" / f"{component_name}.xml",
-            pkg_dir / "control" / f"{component_name}.xml",
-        ]
-
-        # 从 package.xml 中查找组件路径
-        package_xml = pkg_dir / "package.xml"
-        if package_xml.exists():
-            try:
-                tree = ET.parse(package_xml)
-                root = tree.getroot()
-                resources = root.find("resources")
-                if resources:
-                    for res in resources:
-                        if res.tag == "component" and res.get("name", "").replace(".xml", "") == component_name:
-                            res_path = res.get("path", "")
-                            if res_path:
-                                possible_paths.insert(0, pkg_dir / res_path / f"{component_name}.xml")
-                            break
-            except Exception:
-                pass
-
-        # 查找存在的文件
-        component_file = None
-        for path in possible_paths:
-            if path.exists():
-                component_file = path
-                break
-
-        if not component_file:
-            return f"错误：组件不存在：{package_name}/{component_name}"
-
         try:
-            with open(component_file, "r", encoding="utf-8") as f:
-                content = f.read()
-            return content
+            return _resolve_component(ui_project_path, package_name, component_name)["xml"]
         except Exception as e:
             return f"读取错误：{str(e)}"
 
@@ -319,6 +789,35 @@ def register(mcp: FastMCP, project_root: Path, ui_project_path: Path):
 
         return "\n".join(lines)
 
+    @mcp.tool()
+    def fg_component_tree(package_name: str, component_name: str) -> str:
+        """读取组件完整 UI 树，返回机器可读 JSON
+
+        中文定位：组件 UI 树读取器。
+        英文技术名：fg_component_tree。
+        用途：读取组件尺寸、控制器、显示列表节点、节点属性、Gear、Relation、动效和直接资源引用。
+        """
+        try:
+            return _json(_component_tree(ui_project_path, package_name, component_name))
+        except Exception as e:
+            return _json({"error": str(e), "package": package_name, "component": component_name})
+
+    @mcp.tool()
+    def fg_component_controllers(package_name: str, component_name: str) -> str:
+        """读取组件控制器、页面、默认状态和 Gear 绑定，返回 JSON"""
+        try:
+            return _json(_component_controller_report(ui_project_path, package_name, component_name))
+        except Exception as e:
+            return _json({"error": str(e), "package": package_name, "component": component_name})
+
+    @mcp.tool()
+    def fg_component_refs(package_name: str, component_name: str) -> str:
+        """读取组件关联资源，包含图片、组件、字体、loader 引用和缺失引用，返回 JSON"""
+        try:
+            return _json(_component_refs(ui_project_path, package_name, component_name))
+        except Exception as e:
+            return _json({"error": str(e), "package": package_name, "component": component_name})
+
     # ========== fg_write_component 已暂时禁用 ==========
     # @mcp.tool()
     # def fg_write_component(
@@ -401,84 +900,49 @@ def register(mcp: FastMCP, project_root: Path, ui_project_path: Path):
         Returns:
             验证结果
         """
-        xml_content = fg_read_component(package_name, component_name)
-        if xml_content.startswith("错误"):
-            return xml_content
-
-        issues = []
-        warnings = []
-
         try:
-            root = ET.fromstring(xml_content)
-        except ET.ParseError as e:
-            return f"❌ XML 格式错误：{str(e)}"
+            return _format_validation_report(_validate_component(ui_project_path, package_name, component_name))
+        except Exception as e:
+            return f"验证失败：{str(e)}"
 
-        # 检查基础属性
-        size = root.get("size", "")
-        if not size:
-            issues.append("缺少 size 属性")
+    @mcp.tool()
+    def fg_validate_package(package_name: str) -> str:
+        """批量校验包内全部组件
 
-        # 检查控制器
-        controllers = root.findall("controller")
-        for ctrl in controllers:
-            name = ctrl.get("name", "")
-            if not name:
-                issues.append("控制器缺少 name 属性")
+        中文定位：包级审查器。
+        英文技术名：fg_validate_package。
+        用途：检查一个 FairyGUI 包内所有已登记组件的缺图、引用断链、命名、九宫格和控制器状态。
+        """
+        try:
+            results = [
+                _validate_component(ui_project_path, package_name, component_name)
+                for component_name in _component_names_from_package(ui_project_path, package_name)
+            ]
+            return _format_batch_report(package_name, results, "Package Validation")
+        except Exception as e:
+            return f"包校验失败：{str(e)}"
+
+    @mcp.tool()
+    def fg_batch_check(package_name: str, component_names: Optional[str] = None) -> str:
+        """批量检查一个包内的多个组件
+
+        Args:
+            package_name: 包名称
+            component_names: 组件名列表，使用逗号、分号或换行分隔；不传则检查全包
+        """
+        try:
+            if component_names:
+                names = [
+                    item.strip().replace(".xml", "")
+                    for item in re.split(r"[,;\n]+", component_names)
+                    if item.strip()
+                ]
             else:
-                # 检查命名规范
-                if " " in name:
-                    warnings.append(f"控制器 '{name}' 名称包含空格")
-
-                # 检查页面定义
-                pages = ctrl.get("pages", "")
-                if not pages:
-                    warnings.append(f"控制器 '{name}' 没有定义页面")
-
-        # 检查显示列表
-        display_list = root.find("displayList")
-        if display_list is not None:
-            elements = list(display_list)
-            names = set()
-            ids = set()
-
-            for elem in elements:
-                elem_id = elem.get("id", "")
-                elem_name = elem.get("name", "")
-
-                # 检查 ID 唯一性
-                if elem_id in ids:
-                    issues.append(f"元素 ID 重复：{elem_id}")
-                ids.add(elem_id)
-
-                # 检查名称
-                if elem_name:
-                    if elem_name in names:
-                        warnings.append(f"元素名称重复：{elem_name}")
-                    names.add(elem_name)
-
-                # 检查资源引用
-                src = elem.get("src", "")
-                if src and not elem.get("fileName"):
-                    # 警告：有 src 但没有 fileName
-                    pass
-
-        # 生成报告
-        lines = [f"# 组件验证报告：{package_name}/{component_name}", ""]
-
-        if issues:
-            lines.append("## ❌ 错误")
-            for issue in issues:
-                lines.append(f"- {issue}")
-            lines.append("")
-
-        if warnings:
-            lines.append("## ⚠️ 警告")
-            for warning in warnings:
-                lines.append(f"- {warning}")
-            lines.append("")
-
-        if not issues and not warnings:
-            lines.append("## ✅ 验证通过")
-            lines.append("组件符合规范，未发现问题。")
-
-        return "\n".join(lines)
+                names = _component_names_from_package(ui_project_path, package_name)
+            results = [
+                _validate_component(ui_project_path, package_name, component_name)
+                for component_name in names
+            ]
+            return _format_batch_report(package_name, results, "Batch Check")
+        except Exception as e:
+            return f"批量检查失败：{str(e)}"
