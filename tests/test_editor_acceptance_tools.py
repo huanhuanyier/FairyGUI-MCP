@@ -122,6 +122,53 @@ def test_capture_state_stops_when_controller_switch_fails(monkeypatch, tmp_path)
     assert calls == ["open_component", "start_test", "switch_controller"]
 
 
+def test_capture_state_falls_back_to_editor_screenshot_when_preview_capture_fails(monkeypatch, tmp_path):
+    tools = register_editor_tools(tmp_path)
+    calls = []
+    captured_paths = []
+
+    def fake_send_command(action, params, timeout_ms=5000):
+        calls.append(action)
+        if action in {"open_component", "start_test"}:
+            return {"status": "success", "data": {}}
+        if action == "capture_preview":
+            return {"status": "error", "error": "Texture2D.GetPixels out of bounds"}
+        raise AssertionError(f"unexpected action: {action}")
+
+    def fake_capture_editor_screenshot(path):
+        captured_paths.append(path)
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_bytes(b"png")
+        return True
+
+    monkeypatch.setattr(editor_tools, "_send_command", fake_send_command)
+    monkeypatch.setattr(editor_tools, "ensure_editor_active", lambda: True)
+    monkeypatch.setattr(editor_tools, "capture_editor_screenshot", fake_capture_editor_screenshot)
+
+    result = json.loads(
+        tools["fg_editor_capture_state"](
+            "Pkg",
+            "MainPage",
+            save_name="fallback_capture",
+        )
+    )
+
+    assert result["status"] == "success"
+    assert result["fallback"] is True
+    assert result["capture_source"] == "editor_window_fallback"
+    assert result["screenshot"] == "fallback_capture.png"
+    assert result["screenshot_path"].endswith("fallback_capture.png")
+    assert result["preview_capture_error"] == "Texture2D.GetPixels out of bounds"
+    assert captured_paths == [result["screenshot_path"]]
+    assert [step["action"] for step in result["steps"]] == [
+        "open_component",
+        "start_test",
+        "capture_preview",
+        "editor_screenshot_fallback",
+    ]
+    assert calls == ["open_component", "start_test", "capture_preview"]
+
+
 def test_select_node_supports_path_selector(monkeypatch, tmp_path):
     tools = register_editor_tools(tmp_path)
     calls = []

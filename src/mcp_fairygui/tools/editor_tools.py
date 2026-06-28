@@ -424,6 +424,25 @@ def register(mcp: FastMCP, bridge_path: Path):
         capture_result = _send_command("capture_preview", capture_params, timeout_ms=10000)
         steps.append(_step_result("capture_preview", capture_result))
         if capture_result.get("status") != "success":
+            fallback = _capture_editor_window_fallback(save_name, steps)
+            if fallback.get("status") == "success":
+                return _json_result({
+                    "status": "success",
+                    "package_name": package_name,
+                    "component_name": component_name,
+                    "controller_name": controller_name,
+                    "page_index": page_index,
+                    "page_name": page_name,
+                    "device_name": device_name,
+                    "save_name": save_name,
+                    "screenshot_path": fallback["screenshot_path"],
+                    "screenshot": fallback["screenshot"],
+                    "capture_source": "editor_window_fallback",
+                    "fallback": True,
+                    "preview_capture_error": capture_result.get("error", "未知错误"),
+                    "warning": "capture_preview 失败，已退回 Python 端编辑器窗口截图；截图包含编辑器窗口而不是纯预览画布。",
+                    "steps": steps,
+                })
             return _capture_state_failure(
                 "CAPTURE_PREVIEW_FAILED",
                 "capture_preview",
@@ -451,6 +470,7 @@ def register(mcp: FastMCP, bridge_path: Path):
             "screenshot_path": data.get("path", ""),
             "screenshot": data.get("screenshot", f"{save_name}.png"),
             "capture_source": data.get("capture_source", "unknown"),
+            "fallback": False,
             "steps": steps,
         })
 
@@ -1147,6 +1167,39 @@ def _safe_filename_token(value: Any) -> str:
         for ch in str(value).strip()
     ).strip("_")
     return token or "state"
+
+
+def _capture_editor_window_fallback(save_name: str, steps: list) -> Dict[str, Any]:
+    """capture_preview 失败时退回编辑器窗口截图。"""
+    screenshot_dir = _bridge_path / "screenshots"
+    screenshot_dir.mkdir(parents=True, exist_ok=True)
+    screenshot_path = screenshot_dir / f"{save_name}.png"
+
+    ensure_editor_active()
+    captured = capture_editor_screenshot(str(screenshot_path))
+    step = {
+        "action": "editor_screenshot_fallback",
+        "status": "success" if captured else "error",
+        "data": {
+            "path": str(screenshot_path),
+            "screenshot": f"{save_name}.png",
+            "capture_source": "editor_window_fallback",
+        } if captured else {},
+    }
+    if not captured:
+        step["error"] = "无法捕获 FairyGUI 编辑器窗口"
+    steps.append(step)
+
+    if not captured:
+        return {
+            "status": "error",
+            "error": step["error"],
+        }
+    return {
+        "status": "success",
+        "screenshot_path": str(screenshot_path),
+        "screenshot": f"{save_name}.png",
+    }
 
 
 def _capture_state_failure(
